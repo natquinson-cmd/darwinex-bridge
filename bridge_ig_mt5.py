@@ -25,6 +25,7 @@
    python bridge_ig_mt5.py            # boucle normale
    python bridge_ig_mt5.py --selftest # vérifie config + connexions, sans trader
    python bridge_ig_mt5.py --once     # un seul cycle de poll (debug)
+   python bridge_ig_mt5.py --surveille # vérifie que le pont vit, le relance sinon (tâche PontDarwinexVeille)
 ═══════════════════════════════════════════════════════════════════════════
 """
 import base64
@@ -35,6 +36,7 @@ import logging
 import os
 import re
 import struct
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -54,6 +56,20 @@ HERE = Path(__file__).parent
 CONFIG_FILE = HERE / "config.json"
 STATE_FILE = HERE / "bridge_state.json"
 LOG_FILE = HERE / "bridge.log"
+
+# ── Surveillance (30/12/2026) ─────────────────────────────────────────────
+# Le 30/12/2026, le VPS a redémarré sans réseau : le pont est mort au 1er échec de connexion
+# IG, puis une fenêtre fermée l'a arrêté une 2e fois sans une ligne au journal. Le planificateur
+# de tâches ne l'a pas relancé. D'où un signe de vie LOCAL (lisible même sans réseau) et une
+# tâche séparée qui le lit toutes les 2 minutes.
+ALIVE_FILE = HERE / "bridge_alive.txt"      # touché en continu par le pont ; contient son PID
+WATCH_FILE = HERE / "surveillance.json"     # mémoire de la surveillance (relances, alerte en attente)
+PAUSE_FILE = HERE / "PONT_EN_PAUSE"         # créé par stop_pont.bat : arrêt voulu, ne pas relancer
+TASK_NAME = "PontDarwinex"
+MUTEX_NAME = "PontIGDarwinexZero_4000093713"
+FRESH_SECONDS = 90                          # signe de vie plus récent : le pont vit, ou vient de s'arrêter
+FROZEN_SECONDS = 600                        # verrou tenu mais muet depuis 10 min : pont figé
+_last_alive = 0.0
 
 MAGIC = 20260611  # signature des ordres posés par le pont
 
@@ -86,7 +102,7 @@ def acquire_single_instance():
     """True si ce process obtient le verrou exclusif ; False si un pont tourne déjà.
     Windows : mutex nommé du noyau. Linux/Mac : verrou fcntl sur un fichier."""
     global _instance_lock
-    name = "PontIGDarwinexZero_4000093713"
+    name = MUTEX_NAME
     if sys.platform == "win32":
         import ctypes
         kernel32 = ctypes.windll.kernel32
@@ -107,6 +123,18 @@ def acquire_single_instance():
         f.flush()
         _instance_lock = f
         return True
+
+
+def signe_de_vie():
+    """Horodate ALIVE_FILE (au plus toutes les 10 s). Seul le pont qui tient le verrou l'écrit."""
+    global _last_alive
+    if _instance_lock is None or time.time() - _last_alive < 10:
+        return
+    _last_alive = time.time()
+    try:
+        ALIVE_FILE.write_text(str(os.getpid()), encoding="ascii")
+    except Exception:
+        pass   # ne doit jamais gêner le pont
 
 # ── Logging ──────────────────────────────────────────────────────────────
 # Handlers : fichier toujours ; console seulement si elle existe (pythonw/VPS = pas de console)
@@ -150,10 +178,11 @@ def save_state(state):
 # TELEGRAM (optionnel)
 # ══════════════════════════════════════════════════════════════════════════
 def tg_alert(cfg, msg, parse_mode=None):
+    """Envoie l'alerte. Retourne True seulement si Telegram l'a acceptée."""
     tok = cfg.get("telegram", {}).get("bot_token", "")
     chat = cfg.get("telegram", {}).get("chat_id", "")
     if not tok or not chat:
-        return
+        return False
     import ssl
     payload = {"chat_id": chat, "text": f"Pont IG → MT5\n{msg}"}
     if parse_mode:
@@ -175,10 +204,11 @@ def tg_alert(cfg, msg, parse_mode=None):
         try:
             req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
             urllib.request.urlopen(req, timeout=10, context=ctx)
-            return
+            return True
         except Exception as e:  # l'alerte ne doit jamais faire tomber le pont
             last = e
     log.warning(f"Alerte Telegram impossible : {last}")
+    return False
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -399,10 +429,57 @@ class IGClient:
         return best
 
 
+def ig_connect_retry(cfg, ig, state):
+    """Connexion IG PATIENTE au démarrage : réessaie jusqu'à y arriver au lieu d'abandonner au
+    1er échec (30/12/2026, 05:16 : VPS redémarré, réseau pas encore là, pont mort jusqu'à 11:42).
+    Réseau ou IG indisponible : un essai toutes les 30 s, puis toutes les minutes.
+    Identifiants REFUSÉS : 15 min entre les deux premiers essais puis 4 h, car IG bloque le compte
+    après plusieurs refus. Le pont reste en vie pendant l'attente, la surveillance ne le relance donc
+    pas (une relance oublierait la pause). Retourne le nombre de minutes d'attente (0 = tout de suite)."""
+    debut = time.time()
+    essais = refus = 0
+    prevenu = False
+    while True:
+        signe_de_vie()
+        essais += 1
+        try:
+            ig.login()
+            log.info(f"Équité IG : {ig.equity():.2f} € — positions ouvertes : {len(ig.positions())}")
+            break
+        except Exception as e:
+            pause = ig._auth_pause - time.time()
+            if pause > 0:
+                refus += 1
+                attente = pause + 1 if refus <= 2 else 4 * 3600
+            else:
+                attente = 30 if essais <= 20 else 60
+            if essais <= 3 or essais % 10 == 0 or pause > 0:
+                log.error(f"Connexion IG impossible au démarrage (essai {essais}) : {e} "
+                          f"Nouvel essai dans {attente / 60:.1f} min.")
+            # Un hoquet isolé ne mérite pas d'alerte ; sans réseau elle échoue et sera retentée.
+            if not prevenu and (pause > 0 or essais >= 3):
+                prevenu = tg_alert(cfg, f"[!] Pont en attente : connexion IG impossible depuis "
+                                        f"{datetime.fromtimestamp(debut):%H:%M}. Rien n'est répliqué, "
+                                        f"il réessaie tout seul. {e}")
+            heartbeat(cfg, state, event=f"connexion IG impossible : {e}", ok=False)
+            fin = time.time() + attente
+            while time.time() < fin:
+                time.sleep(max(0.1, min(15, fin - time.time())))
+                signe_de_vie()
+                heartbeat(cfg, state, ok=False)
+    if essais == 1:
+        return 0
+    minutes = max(1, round((time.time() - debut) / 60))
+    log.info(f"IG joignable après {essais} essais ({minutes} min).")
+    return minutes
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # CÔTÉ MT5
 # ══════════════════════════════════════════════════════════════════════════
 try:
+    if "--surveille" in sys.argv:
+        raise ImportError   # la surveillance ne touche jamais à MT5
     import MetaTrader5 as mt5
 except ImportError:
     mt5 = None
@@ -449,6 +526,7 @@ def mt5_connect_retry(cfg, state=None, attempts=5, delay=20):
     été répliqués. On patiente donc : mt5.initialize() met déjà ~60 s à échouer, donc
     5 tentatives espacées de 20 s couvrent environ 6 à 7 minutes de démarrage de MT5."""
     for i in range(1, attempts + 1):
+        signe_de_vie()
         info = mt5_connect(cfg, fatal=False)
         if info is not None:
             if i > 1:
@@ -882,6 +960,124 @@ def eod_failsafe(cfg, ig, state):
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# SURVEILLANCE (tâche PontDarwinexVeille, toutes les 2 min : --surveille)
+# ══════════════════════════════════════════════════════════════════════════
+# Ne lit ni IG ni MT5 et n'envoie aucun ordre : elle relance seulement la tâche du pont.
+# Relancer est sans danger pour les positions : les miroirs sont suivis par ticket dans le fichier
+# d'état, et une position IG ouverte pendant l'arrêt est adoptée à blanc (jamais de doublon).
+def verrou_tenu():
+    """True si un pont tient le verrou anti-doublon."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenMutexW.restype = ctypes.c_void_p
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k.OpenMutexW(0x00100000, False, MUTEX_NAME)   # SYNCHRONIZE
+    if h:
+        k.CloseHandle(h)
+        return True
+    return ctypes.get_last_error() == 5               # accès refusé = il existe
+
+
+def age_signe_de_vie():
+    """Secondes depuis le dernier signe de vie, ou None si le pont n'en a jamais écrit."""
+    try:
+        return max(0.0, time.time() - ALIVE_FILE.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _schtasks(action):
+    """schtasks /Run ou /End sur la tâche du pont. Retourne le code de sortie (0 = OK)."""
+    return subprocess.run(["schtasks", action, "/TN", TASK_NAME], capture_output=True, timeout=30,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode
+
+
+def _tuer_pont():
+    """Pont figé que /End n'a pas arrêté (lancé à la main) : termine SON processus et lui seul."""
+    sans_fenetre = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        pid = int(ALIVE_FILE.read_text(encoding="ascii").strip())
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                           capture_output=True, timeout=30, creationflags=sans_fenetre)
+        if r.stdout.lower().lstrip().startswith(b'"python'):
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=30,
+                           creationflags=sans_fenetre)
+    except Exception as e:
+        log.error(f"[SURVEILLANCE] Arrêt du pont figé impossible : {e}")
+
+
+def etat_pont():
+    """'ok', 'mort', 'fige' ou 'attendre' (vient de s'arrêter ou de démarrer : on verra au prochain passage)."""
+    verrou, age = verrou_tenu(), age_signe_de_vie()
+    if verrou:
+        # age None : pont d'une version antérieure, sans signe de vie. On ne le juge pas.
+        return "fige" if age is not None and age >= FROZEN_SECONDS else "ok"
+    return "attendre" if age is not None and age < FRESH_SECONDS else "mort"
+
+
+def surveiller(cfg):
+    if PAUSE_FILE.exists():
+        return
+    try:
+        mem = json.loads(WATCH_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        mem = {}
+    n, derniere = mem.get("relances", 0), mem.get("derniere", 0)
+    avant = dict(mem)
+
+    def alerter(msg):
+        mem["alerte"] = None if tg_alert(cfg, msg) else msg   # sans réseau : renvoyée au prochain passage
+
+    def memoriser():
+        if mem != avant:
+            WATCH_FILE.write_text(json.dumps(mem, ensure_ascii=False), encoding="utf-8")
+
+    if mem.get("alerte"):
+        alerter(mem["alerte"])
+    etat = etat_pont()
+    if etat == "ok" and n and time.time() - derniere > 900:
+        mem["relances"] = n = 0
+    # Relances espacées si elles échouent : tout de suite, puis 5, 10, 20, 40 min, puis 1 h.
+    trop_tot = n > 0 and time.time() - derniere < min(300 * 2 ** (n - 1), 3600)
+    if etat not in ("mort", "fige") or trop_tot:
+        memoriser()
+        return
+    # Second avis : pont en plein démarrage, ou VPS qui sort de veille.
+    time.sleep(60 if etat == "fige" else 20)
+    if etat_pont() != etat or PAUSE_FILE.exists():
+        memoriser()
+        return
+
+    try:
+        depuis = f"{datetime.fromtimestamp(ALIVE_FILE.stat().st_mtime):%d/%m à %H:%M}"
+    except OSError:
+        depuis = "inconnu"
+    quoi = "figé" if etat == "fige" else "arrêté"
+    log.warning(f"[SURVEILLANCE] Pont {quoi} (dernier signe de vie : {depuis}). Relance n°{n + 1}.")
+    if etat == "fige":
+        _schtasks("/End")
+        time.sleep(5)
+        if verrou_tenu():
+            _tuer_pont()
+            time.sleep(3)
+    lance = _schtasks("/Run") == 0
+    mem["relances"], mem["derniere"] = n + 1, time.time()
+    if not lance:
+        log.error(f"[SURVEILLANCE] La tâche {TASK_NAME} n'a pas pu être lancée (absente ou désactivée).")
+    if n == 0:
+        suite = ("Je l'ai relancé." if lance else
+                 "Relance automatique impossible : double-clique sur start_pont.bat sur le VPS.")
+        alerter(f"[!] Pont {quoi}, dernier signe de vie le {depuis}. {suite}\n"
+                f"Une position IG ouverte pendant l'arrêt n'est pas copiée sur Darwinex : vérifie.")
+    elif n == 2:
+        alerter("[!] Le pont ne redémarre pas malgré 3 relances. Je continue d'essayer, au plus une fois "
+                "par heure. Regarde le journal avec voir_pont.bat sur le VPS.")
+    memoriser()
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # BOUCLE PRINCIPALE
 # ══════════════════════════════════════════════════════════════════════════
 def in_window(cfg, now=None):
@@ -901,8 +1097,14 @@ def in_window(cfg, now=None):
 
 def main():
     cfg = load_config()
-    state = load_state()
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "--surveille":
+        try:
+            surveiller(cfg)
+        except Exception as e:
+            log.error(f"[SURVEILLANCE] {e}")
+        return
+    state = load_state()
 
     # Verrou anti-doublon (pas pour les diagnostics courts --selftest/--once)
     if mode not in ("--selftest", "--once"):
@@ -910,18 +1112,16 @@ def main():
             log.error("[STOP] Un autre pont tourne déjà — arrêt immédiat pour éviter les doubles positions.")
             sys.exit(3)  # code 3 = doublon : le lanceur .bat ne redémarre pas
         log.info("[VERROU] Verrou unique acquis — ce pont est le seul actif.")
+        PAUSE_FILE.unlink(missing_ok=True)   # il démarre : la pause demandée par stop_pont.bat est finie
 
     log.info(f"=== Démarrage du pont (dry_run={cfg['dry_run']}) ===")
     ig = IGClient(cfg)
-    try:
+    attente_ig = 0
+    if mode in ("--selftest", "--once"):   # diagnostics : un seul essai, l'erreur s'affiche
         ig.login()
-    except Exception as e:
-        # Ne plus mourir en silence (tâche lancée par pythonw, sans console) : alerte + battement en erreur.
-        log.error(f"Connexion IG impossible au démarrage : {e}")
-        tg_alert(cfg, f"[!] Pont NON démarré : connexion IG impossible. {e}")
-        heartbeat(cfg, state, event=f"connexion IG impossible : {e}", ok=False, force=True)
-        raise
-    log.info(f"Équité IG : {ig.equity():.2f} € — positions ouvertes : {len(ig.positions())}")
+        log.info(f"Équité IG : {ig.equity():.2f} € — positions ouvertes : {len(ig.positions())}")
+    else:
+        attente_ig = ig_connect_retry(cfg, ig, state)
 
     mt5_connect_retry(cfg, state)   # patiente : MT5 peut encore se lancer au boot du VPS
     symbols = {}
@@ -945,12 +1145,15 @@ def main():
 
     eod_done = None
     eod_t = dtime(*map(int, cfg["schedule"]["eod_sync"].split(":")))
-    tg_alert(cfg, f"[OK] Pont démarré (dry_run={cfg['dry_run']})")
+    retard = (f" après {attente_ig} min d'attente d'IG. Une position ouverte entre-temps n'est pas copiée."
+              if attente_ig else "")
+    tg_alert(cfg, f"[OK] Pont démarré (dry_run={cfg['dry_run']}){retard}")
     heartbeat(cfg, state, event="démarrage du pont", force=True)
 
     was_in_window = True  # on vient de démarrer/réconcilier en fenêtre
     err_streak = 0        # erreurs consécutives (pour ne notifier que si ça persiste)
     while True:
+        signe_de_vie()
         try:
             now = datetime.now()
             in_now = in_window(cfg, now)

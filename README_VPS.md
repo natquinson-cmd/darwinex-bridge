@@ -74,7 +74,23 @@ et **arrêtez le pont du PC** (voir Règle d'or). La calibration Darwinex démar
 | Log : `Échec connexion MT5` | Terminal MT5 pas lancé/connecté — ouvrez-le, loguez le compte, « Conserver le mot de passe » |
 | Ordres refusés | Bouton « Algo Trading » pas activé (doit être vert) |
 | `⛔ Un autre pont tourne déjà` | Normal si déjà lancé — un seul tourne, c'est le but |
+| Arrêter le pont volontairement | `stop_pont.bat`. Sinon la surveillance le relance en 2 à 4 min |
+| Relancer le pont | `start_pont.bat` ou `update.bat`. Aucun des deux ne laisse de fenêtre à garder ouverte |
 | Rien dans le log après reboot | La tâche démarre **à l'ouverture de session** : il faut être connecté en RDP au moins une fois (ou configurer l'auto-login Windows du VPS) |
+
+## Surveillance automatique (30/12/2026)
+
+La tâche `PontDarwinexVeille` passe toutes les 2 minutes (`bridge_ig_mt5.py --surveille`) et relance `PontDarwinex` :
+- si le pont ne tourne plus ;
+- s'il tourne mais ne donne plus signe de vie depuis 10 min (`bridge_alive.txt`).
+
+Elle prévient sur Telegram, espace ses essais si le pont ne repart pas (jusqu'à 1 h) et n'envoie jamais d'ordre.
+Elle est installée par `setup_vps.bat`, `start_pont.bat` ou `update.bat` si elle manque. Elle ne voit rien si le VPS lui-même est éteint.
+
+Au démarrage, le pont attend IG aussi longtemps que nécessaire (réseau absent après un redémarrage du VPS).
+Une position IG ouverte pendant un arrêt n'est jamais copiée ensuite.
+
+Tests : `python tests/test_surveillance.py`
 
 ## Double authentification IG (optionnelle)
 

@@ -2,3 +2,6 @@ config.json
 bridge_state.json
 bridge.log
 __pycache__/
+bridge_alive.txt
+surveillance.json
+PONT_EN_PAUSE
